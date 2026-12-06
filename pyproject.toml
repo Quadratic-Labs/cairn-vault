@@ -1,0 +1,49 @@
+[project]
+readme = "README.md"
+name = "cairnvault"
+version = "0.1.0"
+description = "A shared password manager on CairnDB: client-side encryption, signed history, no server"
+authors = [
+    { name = "Thomas Zamojski", email = "thomas.zamojski@quadratic-labs.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "cairndb>=0.5.0",
+    "msgpack>=1.0",
+    "pynacl>=1.6",
+]
+
+[project.optional-dependencies]
+keyring = ["keyring>=25"]  # `cairnvault unlock`
+desktop = ["pyside6-essentials>=6.10"]  # `cairnvault-desktop`
+s3 = ["cairndb[s3]>=0.5.0"]
+gcs = ["cairndb[gcs]>=0.5.0"]
+azure = ["cairndb[azure]>=0.5.0"]
+
+[project.scripts]
+cairnvault = "cairnvault.cli:run"
+
+[project.gui-scripts]
+cairnvault-desktop = "cairnvault.desktop:run"
+
+[build-system]
+requires = ["uv_build>=0.12.8,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "keyring>=25.7.0",
+    "pyside6-essentials>=6.10",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
