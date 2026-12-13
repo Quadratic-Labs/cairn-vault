@@ -78,22 +78,27 @@ cairnvault-desktop                       # or: python -m cairnvault.desktop
 ```
 
 The window asks for the passphrase (or uses the key left by `cairnvault
-unlock`), then lists the entries of the vaults you can open. From there:
-search, show or copy a username or password, open a URL, add, edit and
-delete entries, generate passwords, create a vault. A copied password leaves the clipboard
-after 30 seconds if it is still there. The window syncs every minute, and
-falls back to the local copy, read only, when the bucket is out of reach.
+unlock`). The sidebar chooses what the body lists; a panel opens on the
+right only when you choose a row or start a form.
+
+| Sidebar | Body | Panel |
+|---|---|---|
+| All entries | every entry you can open, with search | read, copy, edit, delete, new entry |
+| a vault, Entries tab | the entries of that vault | the same |
+| a vault, Members tab | who can open it, and as what | change a role, remove, add a member; replace the key |
+| Users | the users of the store, and your own public key | make or withdraw an admin, remove, add a user |
+
+A copied password leaves the clipboard after 30 seconds if it is still
+there. The window syncs every minute, and falls back to the local copy,
+read only, when the bucket is out of reach. Only store admins change
+users and only vault owners change members; everyone sees who is who.
 
 | Key | Action |
 |---|---|
 | Double-click, Ctrl+Shift+C | copy the password |
 | Ctrl+B | copy the username |
-| Ctrl+F, Ctrl+N, F5, Ctrl+L | find, new entry, sync, lock |
-
-**Users** (Ctrl+U) shows your public key to send to an admin, and lets a
-store admin add or remove users and give or withdraw admin rights.
-**Members** (Ctrl+M) lets a vault owner add members, change their role,
-remove them, and replace the vault key. Both show who is who to everyone.
+| Ctrl+F, Ctrl+N, Ctrl+Shift+N | find, new entry, new vault |
+| F5, Ctrl+L, Esc | sync, lock, close the panel |
 
 Creating a key, `init`, `join`, the recovery kit and `restore` are still
 done with the `cairnvault` command. The window has been run on Windows

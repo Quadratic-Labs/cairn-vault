@@ -1,236 +1,153 @@
 """
-Who is in the store, and who can open each vault.
+Who is in the store, and who can open a vault.
 
-Both dialogs stay open while a change is sent and redraw from the
-window's next snapshot. The store decides what is allowed: a refusal
-(the last admin, the last owner) comes back as its error message.
+The store decides what is allowed: a refusal (the last admin, the last
+owner) comes back as its error message.
 """
 
 from typing import Any
 
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLineEdit,
-    QMessageBox,
-    QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit, QPushButton
 
 from cairnvault import crypto
 from cairnvault.desktop.service import Snapshot
+from cairnvault.desktop.widgets import Page, buttons, plain, row
 from cairnvault.state import User
 from cairnvault.store import VaultInfo
 
 ROLES = ("reader", "writer", "owner")
+ROLE_HELP = "reader: reads  ·  writer: also edits entries  ·  owner: also manages members"
 
 
-def _table(*columns: str) -> QTableWidget:
-    table = QTableWidget(0, len(columns))
-    table.setHorizontalHeaderLabels(columns)
-    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    table.verticalHeader().hide()
-    table.setShowGrid(False)
-    header = table.horizontalHeader()
-    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    header.setStretchLastSection(True)
-    return table
-
-
-def _fill(table: QTableWidget, rows: list[tuple[str, ...]], selected: int) -> None:
-    table.blockSignals(True)
-    table.setRowCount(len(rows))
-    for row, cells in enumerate(rows):
-        for column, text in enumerate(cells):
-            table.setItem(row, column, QTableWidgetItem(text))
-    table.clearSelection()
-    if selected >= 0:
-        table.selectRow(selected)
-    table.blockSignals(False)
-
-
-def _selected(table: QTableWidget) -> int:
-    rows = table.selectionModel().selectedRows()
-    return rows[0].row() if rows else -1
-
-
-class _Following(QDialog):
-    """A dialog redrawn whenever the window's snapshot or busy state changes."""
-
-    def __init__(self, main: Any):
-        super().__init__(main)
-        self.main = main
-        main.changed.connect(self.fill)
-
-    def done(self, result: int) -> None:
-        self.main.changed.disconnect(self.fill)
-        super().done(result)
-
-    def fill(self) -> None:
-        raise NotImplementedError
-
-    def confirm(self, title: str, text: str) -> bool:
-        answer = QMessageBox.question(
-            self,
-            title,
-            text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return answer == QMessageBox.StandardButton.Yes
+def _you(snapshot: Snapshot, pk: bytes) -> str:
+    return "  (you)" if pk == snapshot.me else ""
 
 
 # -- users --------------------------------------------------------------------
 
 
-class AddUserDialog(QDialog):
-    def __init__(self, snapshot: Snapshot, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.snapshot = snapshot
-        self.pk = b""
-        self.setWindowTitle("Add user")
-        self.setMinimumWidth(560)
-        self.name = QLineEdit()
-        self.key = QLineEdit()
-        self.key.setPlaceholderText("cvpk-…  (they see it in Users, or with `cairnvault whoami`)")
-        self.admin = QCheckBox("Store admin: may add and remove users")
-        self.message = QLabel()
-        self.message.setWordWrap(True)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.check)
-        buttons.rejected.connect(self.reject)
-        form = QFormLayout(self)
-        form.addRow("Name", self.name)
-        form.addRow("Public key", self.key)
-        form.addRow(self.admin)
-        form.addRow(self.message)
-        form.addRow(buttons)
-
-    def check(self) -> None:
-        name = self.name.text().strip()
-        try:
-            pk = crypto.decode_public_key(self.key.text())
-        except ValueError as exc:
-            text = str(exc)
-            self.message.setText(text[:1].upper() + text[1:] + ".")
-            return
-        if not name:
-            self.message.setText("A user needs a name.")
-        elif any(u.pk == pk for u in self.snapshot.users):
-            self.message.setText(f"This key already belongs to {self.snapshot.name(pk)}.")
-        elif any(u.name.casefold() == name.casefold() for u in self.snapshot.users):
-            self.message.setText(f"There is already a user named {name}.")
-        else:
-            self.pk = pk
-            self.accept()
-
-
-class UsersDialog(_Following):
+class UsersPage(Page):
     def __init__(self, main: Any):
-        super().__init__(main)
-        self.setWindowTitle("Users")
-        self.resize(760, 420)
-        self.users: list[User] = []
-
+        super().__init__(main, ("Name", "Role", "Public key"))
         self.own_key = QLineEdit()
         self.own_key.setReadOnly(True)
-        copy = QPushButton("Copy")
-        copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.own_key.text()))
-        own = QHBoxLayout()
-        own.addWidget(QLabel("Your public key"))
-        own.addWidget(self.own_key, 1)
-        own.addWidget(copy)
+        copy_own = QPushButton("Copy")
+        copy_own.clicked.connect(lambda: self.main.copy(self.own_key.text(), "your public key"))
+        self.add_button = QPushButton("Add user")
+        self.add_button.clicked.connect(self.new)
+        self.bar.addWidget(QLabel("Your public key"))
+        self.bar.addWidget(self.own_key, 1)
+        self.bar.addWidget(copy_own)
+        self.bar.addSpacing(16)
+        self.bar.addWidget(self.add_button)
 
-        self.table = _table("Name", "Role", "Public key")
-        self.table.itemSelectionChanged.connect(self._enable)
-        self.note = QLabel()
-        self.note.setWordWrap(True)
-        self.add_button = QPushButton("Add user…")
-        self.add_button.clicked.connect(self.add)
+        self.v_role = plain()
+        self.v_key = QLineEdit()
+        self.v_key.setReadOnly(True)
+        copy_key = QPushButton("Copy")
+        copy_key.clicked.connect(lambda: self.main.copy(self.v_key.text(), "the public key"))
+        self.v_vaults = plain()
+        self.v_note = plain()
         self.admin_button = QPushButton("Make admin")
         self.admin_button.clicked.connect(self.toggle_admin)
-        self.remove_button = QPushButton("Remove…")
+        self.remove_button = QPushButton("Remove")
         self.remove_button.clicked.connect(self.remove)
-        close = QPushButton("Close")
-        close.clicked.connect(self.accept)
-        buttons = QHBoxLayout()
-        for button in (self.add_button, self.admin_button, self.remove_button):
-            buttons.addWidget(button)
-        buttons.addStretch(1)
-        buttons.addWidget(close)
+        view = QFormLayout(self.view)
+        view.setContentsMargins(0, 0, 0, 0)
+        view.addRow("Role", self.v_role)
+        view.addRow("Public key", row(self.v_key, copy_key))
+        view.addRow("Vaults", self.v_vaults)
+        view.addRow(self.v_note)
+        view.addRow(buttons(self.admin_button, self.remove_button))
 
-        layout = QVBoxLayout(self)
-        layout.addLayout(own)
-        layout.addWidget(self.table, 1)
-        layout.addWidget(self.note)
-        layout.addLayout(buttons)
-        self.fill()
+        self.f_name = QLineEdit()
+        self.f_key = QLineEdit()
+        self.f_key.setPlaceholderText("cvpk-…")
+        self.f_admin = QCheckBox("Store admin: may add and remove users")
+        self.f_message = plain()
+        self.save_button = QPushButton("Add")
+        self.save_button.clicked.connect(self.save)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.close_panel)
+        form = QFormLayout(self.form)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.addRow("Name", self.f_name)
+        form.addRow("Public key", self.f_key)
+        form.addRow(plain("They find their key on this page of their own window."))
+        form.addRow(self.f_admin)
+        form.addRow(plain("A new user opens no vault until an owner adds them to it."))
+        form.addRow(self.f_message)
+        form.addRow(buttons(self.save_button, cancel))
 
-    def chosen(self) -> User | None:
-        row = _selected(self.table)
-        return self.users[row] if 0 <= row < len(self.users) else None
-
-    def fill(self) -> None:
-        snapshot: Snapshot | None = self.main.snapshot
-        if snapshot is None:
-            return
-        keep = self.chosen()
-        self.users = list(snapshot.users)
+    def load(self, snapshot: Snapshot) -> list[User]:
         self.own_key.setText(crypto.encode_public_key(snapshot.me))
-        rows = [
-            (
-                u.name + ("  (you)" if u.pk == snapshot.me else ""),
-                "admin" if u.admin else "user",
-                crypto.encode_public_key(u.pk),
-            )
-            for u in self.users
-        ]
-        selected = next((i for i, u in enumerate(self.users) if keep and u.pk == keep.pk), -1)
-        _fill(self.table, rows, selected)
-        if snapshot.user is None:
-            self.note.setText("Your key is not a user of this store: send an admin the key above.")
-        elif not snapshot.admin:
-            self.note.setText("Only store admins add and remove users.")
-        else:
-            self.note.setText("A new user opens no vault until an owner adds them in Members.")
-        self._enable()
+        return list(snapshot.users)
 
-    def _enable(self) -> None:
-        snapshot: Snapshot | None = self.main.snapshot
-        allowed = bool(snapshot and snapshot.admin) and self.main.ready()
-        user = self.chosen()
+    def key(self, item: User) -> bytes:
+        return item.pk
+
+    def cells(self, snapshot: Snapshot, item: User) -> tuple[str, ...]:
+        role = "admin" if item.admin else "user"
+        return (item.name + _you(snapshot, item.pk), role, crypto.encode_public_key(item.pk))
+
+    def title_of(self, snapshot: Snapshot, item: User) -> str:
+        return item.name + _you(snapshot, item.pk)
+
+    def show_item(self, snapshot: Snapshot, item: User) -> None:
+        self.v_role.setText("Store admin: adds and removes users" if item.admin else "User")
+        self.v_key.setText(crypto.encode_public_key(item.pk))
+        # Only the vaults we can open have a name we can show.
+        held = [
+            f"{v.label} ({v.members[item.pk]})" for v in snapshot.vaults if item.pk in v.members
+        ]
+        self.v_vaults.setText(", ".join(held) or "none of the vaults you can open")
+        self.v_note.setText("" if snapshot.admin else "Only store admins add and remove users.")
+
+    def update_actions(self, snapshot: Snapshot, ready: bool) -> None:
+        allowed, user = ready and snapshot.admin, self.chosen()
         self.add_button.setEnabled(allowed)
+        self.save_button.setEnabled(allowed)
         self.admin_button.setEnabled(allowed and user is not None)
         self.admin_button.setText("Withdraw admin" if user and user.admin else "Make admin")
         self.remove_button.setEnabled(allowed and user is not None)
 
-    def add(self) -> None:
-        dialog = AddUserDialog(self.main.snapshot, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            name, pk, admin = dialog.name.text().strip(), dialog.pk, dialog.admin.isChecked()
-            self.main.run(lambda: self.main.service.add_user(name, pk, admin), "Adding the user…")
+    def new(self) -> None:
+        self.f_name.clear()
+        self.f_key.clear()
+        self.f_admin.setChecked(False)
+        self.f_message.setText("")
+        self.open_form("Add user")
+        self.f_name.setFocus()
+
+    def save(self) -> None:
+        snapshot: Snapshot = self.main.snapshot
+        name, admin = self.f_name.text().strip(), self.f_admin.isChecked()
+        try:
+            pk = crypto.decode_public_key(self.f_key.text())
+        except ValueError as exc:
+            text = str(exc)
+            self.f_message.setText(text[:1].upper() + text[1:] + ".")
+            return
+        if not name:
+            self.f_message.setText("A user needs a name.")
+        elif any(u.pk == pk for u in snapshot.users):
+            self.f_message.setText(f"This key already belongs to {snapshot.name(pk)}.")
+        elif any(u.name.casefold() == name.casefold() for u in snapshot.users):
+            self.f_message.setText(f"There is already a user named {name}.")
+        else:
+            self.f_message.setText("")
+            self.main.run(
+                lambda: self.main.service.add_user(name, pk, admin),
+                "Adding the user…",
+                then=lambda: self.select(pk),
+            )
 
     def toggle_admin(self) -> None:
         user = self.chosen()
         if user is None:
             return
         pk, admin = user.pk, not user.admin
-        if pk == self.main.snapshot.me and not self.confirm(
+        if pk == self.main.snapshot.me and not self.main.confirm(
             "Withdraw admin", "Give up your own admin rights? Another admin must give them back."
         ):
             return
@@ -245,7 +162,7 @@ class UsersDialog(_Following):
             "The keys of the vaults they could open are replaced, and the passwords "
             "they could read are flagged: they may have kept a copy, so change them."
         )
-        if self.confirm("Remove user", text):
+        if self.main.confirm("Remove user", text):
             pk = user.pk
             self.main.run(lambda: self.main.service.remove_user(pk), "Removing the user…")
 
@@ -253,129 +170,136 @@ class UsersDialog(_Following):
 # -- vault members ------------------------------------------------------------
 
 
-class MembersDialog(_Following):
-    def __init__(self, main: Any, vault_id: bytes | None = None):
-        super().__init__(main)
-        self.setWindowTitle("Vault members")
-        self.resize(560, 440)
-        self.members: list[tuple[bytes, str]] = []
+class MembersPage(Page):
+    """The members of one vault; an item is a (public key, role) pair."""
 
-        self.vault = QComboBox()
-        for vault in main.snapshot.vaults:
-            self.vault.addItem(vault.label, vault.id)
-        if vault_id is not None and (index := self.vault.findData(vault_id)) >= 0:
-            self.vault.setCurrentIndex(index)
-        self.vault.currentIndexChanged.connect(self.fill)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Vault"))
-        top.addWidget(self.vault, 1)
-
-        self.table = _table("User", "Role")
-        self.table.itemSelectionChanged.connect(self._enable)
-        self.note = QLabel()
-        self.note.setWordWrap(True)
-
-        self.candidate = QComboBox()
-        self.new_role = QComboBox()
-        self.new_role.addItems(ROLES)
-        self.new_role.setCurrentText("writer")
-        self.add_button = QPushButton("Add member")
-        self.add_button.clicked.connect(self.add)
-        adding = QHBoxLayout()
-        adding.addWidget(self.candidate, 1)
-        adding.addWidget(self.new_role)
-        adding.addWidget(self.add_button)
-
-        self.role = QComboBox()
-        self.role.addItems(ROLES)
-        self.role_button = QPushButton("Set role")
-        self.role_button.clicked.connect(self.set_role)
-        self.revoke_button = QPushButton("Remove…")
-        self.revoke_button.clicked.connect(self.revoke)
+    def __init__(self, main: Any):
+        super().__init__(main, ("User", "Role"))
+        self.scope: bytes | None = None
+        self.note = plain()
         self.rotate_button = QPushButton("Replace key")
         self.rotate_button.setToolTip("Give the vault a fresh key, wrapped to its current members")
         self.rotate_button.clicked.connect(self.rotate)
-        close = QPushButton("Close")
-        close.clicked.connect(self.accept)
-        changing = QHBoxLayout()
-        for widget in (self.role, self.role_button, self.revoke_button):
-            changing.addWidget(widget)
-        changing.addStretch(1)
-        changing.addWidget(self.rotate_button)
-        changing.addWidget(close)
+        self.add_button = QPushButton("Add member")
+        self.add_button.clicked.connect(self.new)
+        self.bar.addWidget(self.note, 1)
+        self.bar.addWidget(self.rotate_button)
+        self.bar.addWidget(self.add_button)
 
-        layout = QVBoxLayout(self)
-        layout.addLayout(top)
-        layout.addWidget(self.table, 1)
-        layout.addLayout(adding)
-        layout.addLayout(changing)
-        layout.addWidget(self.note)
-        self.fill()
+        self.v_role = QComboBox()
+        self.v_role.addItems(ROLES)
+        self.role_button = QPushButton("Set role")
+        self.role_button.clicked.connect(self.set_role)
+        self.remove_button = QPushButton("Remove from vault")
+        self.remove_button.clicked.connect(self.remove)
+        view = QFormLayout(self.view)
+        view.setContentsMargins(0, 0, 0, 0)
+        view.addRow("Role", row(self.v_role, self.role_button))
+        view.addRow(plain(ROLE_HELP))
+        view.addRow(buttons(self.remove_button))
+        self._shown: tuple[bytes, str] | None = None
 
-    def current(self) -> VaultInfo | None:
+        self.f_user = QComboBox()
+        self.f_role = QComboBox()
+        self.f_role.addItems(ROLES)
+        self.f_message = plain()
+        self.save_button = QPushButton("Add")
+        self.save_button.clicked.connect(self.save)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.close_panel)
+        form = QFormLayout(self.form)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.addRow("User", self.f_user)
+        form.addRow("Role", self.f_role)
+        form.addRow(plain(ROLE_HELP))
+        form.addRow(self.f_message)
+        form.addRow(buttons(self.save_button, cancel))
+
+    def set_scope(self, vault_id: bytes | None) -> None:
+        if vault_id != self.scope:
+            self.scope = vault_id
+            self.selected_key, self.in_form = None, False
+        self.refresh()
+
+    def vault(self) -> VaultInfo | None:
         snapshot: Snapshot | None = self.main.snapshot
-        chosen = self.vault.currentData()
-        return next((v for v in snapshot.vaults if v.id == chosen), None) if snapshot else None
+        return next((v for v in snapshot.vaults if v.id == self.scope), None) if snapshot else None
 
-    def chosen(self) -> tuple[bytes, str] | None:
-        row = _selected(self.table)
-        return self.members[row] if 0 <= row < len(self.members) else None
+    def candidates(self) -> list[User]:
+        vault = self.vault()
+        return [u for u in self.main.snapshot.users if vault and u.pk not in vault.members]
 
-    def fill(self) -> None:
-        snapshot: Snapshot | None = self.main.snapshot
-        vault = self.current()
-        if snapshot is None or vault is None:
-            return
-        keep = self.chosen()
-        self.members = sorted(vault.members.items(), key=lambda m: snapshot.name(m[0]).casefold())
-        rows = [
-            (snapshot.name(pk) + ("  (you)" if pk == snapshot.me else ""), role)
-            for pk, role in self.members
-        ]
-        selected = next((i for i, m in enumerate(self.members) if keep and m[0] == keep[0]), -1)
-        _fill(self.table, rows, selected)
+    def load(self, snapshot: Snapshot) -> list[tuple[bytes, str]]:
+        vault = self.vault()
+        if vault is None:
+            return []
+        return sorted(vault.members.items(), key=lambda m: snapshot.name(m[0]).casefold())
 
-        self.candidate.clear()
-        for user in snapshot.users:
-            if user.pk not in vault.members:
-                self.candidate.addItem(user.name, user.pk)
-        if vault.role != "owner":
+    def key(self, item: tuple[bytes, str]) -> bytes:
+        return item[0]
+
+    def cells(self, snapshot: Snapshot, item: tuple[bytes, str]) -> tuple[str, ...]:
+        return (snapshot.name(item[0]) + _you(snapshot, item[0]), item[1])
+
+    def title_of(self, snapshot: Snapshot, item: tuple[bytes, str]) -> str:
+        return snapshot.name(item[0]) + _you(snapshot, item[0])
+
+    def show_item(self, snapshot: Snapshot, item: tuple[bytes, str]) -> None:
+        if item != self._shown:  # keep a role being chosen across refreshes
+            self.v_role.setCurrentText(item[1])
+            self._shown = item
+
+    def update_actions(self, snapshot: Snapshot, ready: bool) -> None:
+        vault, member = self.vault(), self.chosen()
+        owner = vault is not None and vault.role == "owner"
+        allowed = ready and owner
+        if vault is None:
+            self.note.setText("")
+        elif not owner:
             self.note.setText(
                 f"You are {vault.role} of this vault: only its owners manage members."
             )
         elif vault.rotation_pending:
-            self.note.setText("A member left this vault: replace its key before writing to it.")
-        elif self.candidate.count() == 0:
+            self.note.setText("⚠ A member left this vault: replace its key before writing to it.")
+        elif not self.candidates():
             self.note.setText("Every user of the store is a member. Add people in Users first.")
         else:
             self.note.setText("")
-        self._enable()
-
-    def _enable(self) -> None:
-        vault, member = self.current(), self.chosen()
-        allowed = bool(vault and vault.role == "owner") and self.main.ready()
-        self.add_button.setEnabled(allowed and self.candidate.count() > 0)
-        self.role_button.setEnabled(allowed and member is not None)
-        self.revoke_button.setEnabled(allowed and member is not None)
+        self.add_button.setEnabled(allowed and bool(self.candidates()))
         self.rotate_button.setEnabled(allowed)
-        if member is not None:
-            self.role.setCurrentText(member[1])
+        self.save_button.setEnabled(allowed)
+        self.v_role.setEnabled(allowed)
+        self.role_button.setEnabled(allowed and member is not None)
+        self.remove_button.setEnabled(allowed and member is not None)
 
-    def add(self) -> None:
-        vault, pk, role = self.current(), self.candidate.currentData(), self.new_role.currentText()
-        if vault is not None and pk is not None:
-            vault_id = vault.id
-            self.main.run(lambda: self.main.service.grant(vault_id, pk, role), "Adding the member…")
+    def new(self) -> None:
+        self.f_user.clear()
+        for user in self.candidates():
+            self.f_user.addItem(user.name, user.pk)
+        self.f_role.setCurrentText("writer")
+        self.f_message.setText("")
+        self.open_form("Add member")
+
+    def save(self) -> None:
+        vault_id, pk, role = self.scope, self.f_user.currentData(), self.f_role.currentText()
+        if vault_id is None or pk is None:
+            self.f_message.setText("Choose a user.")
+            return
+        self.main.run(
+            lambda: self.main.service.grant(vault_id, pk, role),
+            "Adding the member…",
+            then=lambda: self.select(pk),
+        )
 
     def set_role(self) -> None:
-        vault, member, role = self.current(), self.chosen(), self.role.currentText()
-        if vault is None or member is None or member[1] == role:
+        member, role, vault_id = self.chosen(), self.v_role.currentText(), self.scope
+        if vault_id is None or member is None or member[1] == role:
             return
-        vault_id, pk = vault.id, member[0]
+        pk = member[0]
         self.main.run(lambda: self.main.service.grant(vault_id, pk, role), "Changing the role…")
 
-    def revoke(self) -> None:
-        vault, member = self.current(), self.chosen()
+    def remove(self) -> None:
+        member, vault = self.chosen(), self.vault()
         if vault is None or member is None:
             return
         text = (
@@ -383,12 +307,11 @@ class MembersDialog(_Following):
             "The vault gets a new key, and the passwords they could read are flagged: "
             "they may have kept a copy, so change them."
         )
-        if self.confirm("Remove member", text):
+        if self.main.confirm("Remove member", text):
             vault_id, pk = vault.id, member[0]
             self.main.run(lambda: self.main.service.revoke(vault_id, pk), "Removing the member…")
 
     def rotate(self) -> None:
-        vault = self.current()
-        if vault is not None:
-            vault_id = vault.id
+        vault_id = self.scope
+        if vault_id is not None:
             self.main.run(lambda: self.main.service.rotate(vault_id), "Replacing the key…")

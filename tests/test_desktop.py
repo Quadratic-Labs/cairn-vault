@@ -12,8 +12,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QDialog
 
-from cairnvault.desktop.app import EntryDialog, MainWindow, UnlockDialog
-from cairnvault.desktop.people import AddUserDialog, MembersDialog, UsersDialog
+from cairnvault.desktop.app import ALL, USERS, VAULT, MainWindow, UnlockDialog
 from cairnvault.desktop.service import Service
 from cairnvault.desktop.worker import Worker
 from cairnvault.errors import BadPassphrase
@@ -93,61 +92,207 @@ def test_service_reads_the_local_copy_when_the_bucket_is_out_of_reach(desk, monk
     assert not snapshot.online and len(snapshot.entries) == 2
 
 
-def test_window_lists_filters_copies_and_clears(desk):
-    _app, worker, service = desk
+@pytest.fixture
+def window(desk, monkeypatch):
+    """Alice's window, unlocked; confirmations answer yes."""
+    app, worker, service = desk
     window = MainWindow(worker, service)
+    monkeypatch.setattr(window, "confirm", lambda title, text: True)
     window.show_snapshot(call(desk, lambda: service.open("team", "pw-alice")))
     window.show()
-    assert "Acme" in window.windowTitle()
+    window.settle = lambda: wait(app, window.ready)
+    yield window
+    window.close()
+
+
+def nav(window):
+    return [window.nav.item(i).text() for i in range(window.nav.count())]
+
+
+def vault_id(window, name):
+    return next(v.id for v in window.snapshot.vaults if v.label == name)
+
+
+def test_sidebar_chooses_what_the_body_lists(window):
+    assert nav(window) == [
+        "ENTRIES", "All entries  (2)", "infra  (1)", "web  (1)", "STORE", "Users  (1)",
+    ]  # fmt: skip
     assert "only admin" in window.banner.text()
-    assert window.table.rowCount() == 2 and window.vaults.count() == 3
+    assert window.title.text() == "All entries" and window.page() is window.entries
+    assert window.entries.table.rowCount() == 2 and window.tabs.isHidden()
+    assert window.entries.panel.isHidden()  # nothing is shown until a row is chosen
 
-    window.search.setText("shop")
-    assert window.table.rowCount() == 1
-    window.table.selectRow(0)
-    assert window.d_title.text() == "web/Shop" and window.d_open.isEnabled()
-    assert window.d_password.echoMode() == window.d_password.EchoMode.Password
+    window.nav.setCurrentRow(2)  # infra, by clicking the sidebar
+    assert window.title.text() == "infra" and not window.tabs.isHidden()
+    assert window.entries.table.rowCount() == 1
+    assert window.entries.table.isColumnHidden(3)  # no vault column inside a vault
+    window.tabs.setCurrentIndex(1)
+    assert window.page() is window.members and window.members.table.rowCount() == 1
 
-    window.copy_password()
+    window.nav.setCurrentRow(5)
+    assert window.title.text() == "Users" and window.page() is window.users
+    assert window.users.table.rowCount() == 1 and window.tabs.isHidden()
+
+
+def test_choosing_an_entry_opens_its_panel_and_copies(window):
+    entries = window.entries
+    entries.search.setText("shop")
+    assert entries.table.rowCount() == 1
+    entries.table.selectRow(0)
+    assert not entries.panel.isHidden() and entries.panel.title.text() == "Shop"
+    assert entries.v_username.text() == "ops" and entries.v_open.isEnabled()
+    assert entries.v_password.echoMode() == entries.v_password.EchoMode.Password
+
+    entries.copy("password")
     assert QGuiApplication.clipboard().text() == "hunter2"
     window._clear_clipboard()
     assert QGuiApplication.clipboard().text() == ""
-    window.copy_username()
+    entries.copy("username")
     assert QGuiApplication.clipboard().text() == "ops"
 
-    window.search.clear()
-    window.vaults.setCurrentRow(1)  # infra
-    assert window.table.rowCount() == 1
-    window.table.selectRow(0)
-    assert window.d_other.text() == "port: 5432"
-    window.close()
-    assert window.snapshot is None and window.table.rowCount() == 0
+    entries.close_panel()
+    assert entries.panel.isHidden() and entries.chosen() is None
+    entries.search.clear()
+    window.go(VAULT, vault_id(window, "infra"))
+    entries.table.selectRow(0)
+    assert entries.v_other.text() == "port: 5432"
+
+    window.forget()
+    assert window.snapshot is None and entries.table.rowCount() == 0 and entries.panel.isHidden()
 
 
-def test_editing_keeps_custom_fields_and_refuses_a_duplicate_title(desk):
-    app, worker, service = desk
-    window = MainWindow(worker, service)
-    window.show_snapshot(call(desk, lambda: service.open("team", "pw-alice")))
-    database = window.snapshot.entries[0]
+def test_entries_are_created_edited_and_deleted_in_the_panel(window):
+    app, entries = QApplication.instance(), window.entries
+    window.go(VAULT, vault_id(window, "infra"))
+    entries.new()
+    assert entries.panel.title.text() == "New entry" and entries.f_vault.currentText() == "infra"
+    entries.save()
+    assert "needs a title" in entries.f_message.text()
+    entries.f_title.setText("database")
+    entries.save()
+    assert "already has an entry" in entries.f_message.text()
+    entries.f_title.setText("Cache")
+    entries.generate()
+    entries.save()
+    wait(app, lambda: entries.table.rowCount() == 2)
+    window.settle()
+    assert entries.chosen().title == "Cache"  # the new entry is chosen and shown
+    assert not entries.in_form and len(entries.v_password.text()) == 24
 
-    dialog = EntryDialog(window.snapshot, database)
-    dialog.username.setText("")
-    dialog._generate()
-    dialog._check()
-    assert dialog.result() == QDialog.DialogCode.Accepted
-    vault_id, fields = dialog.result_fields()
-    assert fields["port"] == "5432" and "username" not in fields
-    assert len(fields["password"]) == 24 and fields["password"] != "s3cret"
+    entries.select(next(e.id for e in window.snapshot.entries if e.title == "Database"))
+    entries.edit()
+    assert entries.panel.title.text() == "Edit Database" and not entries.f_vault.isEnabled()
+    entries.f_username.setText("")
+    entries.f_password.setText("new-secret")
+    entries.save()
+    wait(app, lambda: entries.chosen() is not None and entries.chosen().versions == 2)
+    window.settle()
+    saved = entries.chosen().fields
+    assert saved["port"] == "5432" and "username" not in saved and saved["password"] == "new-secret"
 
-    dialog = EntryDialog(window.snapshot, vault_id=database.vault.id)
-    dialog.title.setText("database")
-    dialog._check()
-    assert "already has an entry" in dialog.message.text()
+    entries.delete()
+    wait(app, lambda: entries.table.rowCount() == 1)
+    assert entries.panel.isHidden()
 
-    window._run(lambda: service.save(vault_id, fields, database.id), "Saving…")
-    wait(app, lambda: window.snapshot.entries[0].versions == 2)
-    assert window.snapshot.entries[0].get("password") == fields["password"]
-    window.close()
+
+def test_a_failed_save_keeps_the_form(window, monkeypatch):
+    app, entries = QApplication.instance(), window.entries
+    shown = []
+    monkeypatch.setattr("cairnvault.desktop.app.QMessageBox.warning", lambda *a: shown.append(a[2]))
+
+    async def fails(*args):
+        raise OSError("no network")
+
+    monkeypatch.setattr(window.service, "save", fails)
+    entries.new()
+    entries.f_title.setText("Typed with care")
+    entries.save()
+    wait(app, lambda: shown)
+    assert shown == ["no network"]
+    assert entries.in_form and entries.f_title.text() == "Typed with care"
+    assert entries.save_button.isEnabled()
+
+
+def test_users_and_members_are_managed_in_their_pages(window, alice, tmp_path):
+    app, users, members = QApplication.instance(), window.users, window.members
+    bob = Person(tmp_path, "bob")
+    bob_key = bob.keygen()
+    bob("join", "team", "--store-id", _store_id(alice), "--path", tmp_path / "bucket")
+
+    window.go(USERS)
+    assert users.own_key.text().startswith("cvpk-") and users.add_button.isEnabled()
+    users.new()
+    users.f_name.setText("bob")
+    users.f_key.setText(bob_key[:-8] + "aaaaaaaa")
+    users.save()
+    assert "checksum" in users.f_message.text()
+    users.f_key.setText(bob_key)
+    users.save()
+    wait(app, lambda: users.table.rowCount() == 2)
+    window.settle()
+    assert users.panel.title.text() == "bob" and users.admin_button.text() == "Make admin"
+    assert "Users  (2)" in nav(window)
+
+    users.toggle_admin()
+    wait(app, lambda: window.snapshot.users[1].admin)
+    window.settle()
+    assert users.admin_button.text() == "Withdraw admin"
+
+    infra = vault_id(window, "infra")
+    window.go(VAULT, infra, members=True)
+    assert window.page() is members and members.table.rowCount() == 1
+    members.new()
+    assert members.f_user.currentText() == "bob" and members.f_role.currentText() == "writer"
+    members.save()
+    wait(app, lambda: members.table.rowCount() == 2)
+    window.settle()
+    assert members.panel.title.text() == "bob" and members.v_role.currentText() == "writer"
+    assert "infra/Database" in bob("ls")
+
+    members.v_role.setCurrentText("owner")
+    members.set_role()
+    wait(app, lambda: window.snapshot.vaults[0].members[members.chosen()[0]] == "owner")
+    window.settle()
+    assert not any("infra has a single owner" in w for w in window.snapshot.warnings)
+
+    members.remove()
+    wait(app, lambda: members.table.rowCount() == 1)
+    window.settle()
+    assert window.snapshot.vaults[0].epoch == 2  # the key was replaced
+    assert "known to former members" in window.banner.text()
+    assert "infra/Database" not in bob("ls")
+
+    window.go(USERS)
+    users.select(next(u.pk for u in window.snapshot.users if u.name == "bob"))
+    users.remove()
+    wait(app, lambda: users.table.rowCount() == 1)
+    assert users.panel.isHidden()
+
+
+def test_a_plain_user_sees_people_but_cannot_change_them(desk, alice, tmp_path):
+    _, worker, _ = desk
+    bob = Person(tmp_path, "bob")
+    alice("user", "add", "bob", bob.keygen())
+    alice("vault", "grant", "infra", "bob", "--role", "reader")
+    bob("join", "team", "--store-id", _store_id(alice), "--path", tmp_path / "bucket")
+    theirs = Service(Profile(bob.home))
+    try:
+        window = MainWindow(worker, theirs)
+        window.show_snapshot(call(desk, lambda: theirs.open("team", "pw-bob")))
+        assert not window.entries.new_button.isEnabled()  # a reader writes nowhere
+        window.go(USERS)
+        window.users.table.selectRow(0)
+        assert "Only store admins" in window.users.v_note.text()
+        assert not window.users.add_button.isEnabled()
+        assert not window.users.remove_button.isEnabled()
+        window.go(VAULT, vault_id(window, "infra"), members=True)
+        window.members.table.selectRow(0)
+        assert "only its owners" in window.members.note.text()
+        assert not window.members.add_button.isEnabled()
+        assert not window.members.remove_button.isEnabled()
+        window.close()
+    finally:
+        call(desk, theirs.close)
 
 
 def test_an_empty_store_says_so_and_a_vault_can_be_created(tmp_path):
@@ -161,107 +306,15 @@ def test_an_empty_store_says_so_and_a_vault_can_be_created(tmp_path):
         window = MainWindow(worker, service)
         window.show_snapshot(call(desk, lambda: service.open(None, "pw-bea")))
         assert "create one with New vault" in window.banner.text()
-        assert window.vault_action.isEnabled() and not window.new_action.isEnabled()
-        window._run(lambda: service.create_vault("infra"), "Creating the vault…")
+        assert window.vault_button.isEnabled() and not window.entries.new_button.isEnabled()
+        window.run(lambda: service.create_vault("infra"), "Creating the vault…")
         wait(app, lambda: window.snapshot.vaults)
-        assert window.vaults.item(1).text() == "infra (0)" and window.new_action.isEnabled()
+        assert "infra  (0)" in nav(window) and window.entries.new_button.isEnabled()
         assert "create one" not in window.banner.text()
+        window.go(ALL)
         window.close()
     finally:
         worker.stop(service.close)
-
-
-def test_users_and_members_are_managed_from_the_window(desk, alice, tmp_path, monkeypatch):
-    app, worker, service = desk
-    bob = Person(tmp_path, "bob")
-    bob_key = bob.keygen()
-    window = MainWindow(worker, service)
-    window.show_snapshot(call(desk, lambda: service.open("team", "pw-alice")))
-    monkeypatch.setattr("cairnvault.desktop.people._Following.confirm", lambda *a: True)
-
-    def settled():
-        wait(app, window.ready)
-
-    users = UsersDialog(window)
-    assert users.own_key.text().startswith("cvpk-") and users.table.rowCount() == 1
-    assert users.add_button.isEnabled() and not users.remove_button.isEnabled()
-
-    adding = AddUserDialog(window.snapshot)
-    adding.name.setText("bob")
-    adding.key.setText(bob_key[:-8] + "aaaaaaaa")
-    adding.check()
-    assert "checksum" in adding.message.text()
-    adding.key.setText(bob_key)
-    adding.check()
-    assert adding.result() == QDialog.DialogCode.Accepted
-    window.run(lambda: service.add_user("bob", adding.pk, False), "Adding…")
-    wait(app, lambda: users.table.rowCount() == 2)  # the open dialog follows the store
-    settled()
-
-    users.table.selectRow(1)
-    assert users.admin_button.text() == "Make admin"
-    users.toggle_admin()
-    wait(app, lambda: window.snapshot.users[1].admin)
-    settled()
-    assert users.admin_button.text() == "Withdraw admin"
-
-    members = MembersDialog(window, window.snapshot.vaults[0].id)
-    assert members.vault.currentText() == "infra" and members.table.rowCount() == 1
-    assert members.candidate.currentText() == "bob"
-    members.add()
-    wait(app, lambda: members.table.rowCount() == 2)
-    settled()
-    assert "infra/Database" in bob(
-        "join", "team", "--store-id", _store_id(alice), "--path", tmp_path / "bucket"
-    ) + bob("ls")
-
-    members.table.selectRow(1)
-    assert members.role.currentText() == "writer"
-    members.role.setCurrentText("owner")
-    members.set_role()
-    wait(app, lambda: window.snapshot.vaults[0].members[adding.pk] == "owner")
-    settled()
-    assert not any("infra has a single owner" in w for w in window.snapshot.warnings)
-
-    members.table.selectRow(1)
-    members.revoke()
-    wait(app, lambda: members.table.rowCount() == 1)
-    settled()
-    assert window.snapshot.vaults[0].epoch == 2  # the key was replaced
-    assert "known to former members" in window.banner.text()
-    assert "infra/Database" not in bob("ls")
-
-    users.table.selectRow(1)
-    users.remove()
-    wait(app, lambda: users.table.rowCount() == 1)
-    users.close()
-    members.close()
-    window.close()
-
-
-def test_a_plain_user_sees_people_but_cannot_change_them(desk, alice, tmp_path):
-    _, worker, _ = desk
-    bob = Person(tmp_path, "bob")
-    alice("user", "add", "bob", bob.keygen())
-    alice("vault", "grant", "infra", "bob", "--role", "reader")
-    bob("join", "team", "--store-id", _store_id(alice), "--path", tmp_path / "bucket")
-    theirs = Service(Profile(bob.home))
-    try:
-        window = MainWindow(worker, theirs)
-        window.show_snapshot(call(desk, lambda: theirs.open("team", "pw-bob")))
-        users = UsersDialog(window)
-        assert users.table.rowCount() == 2 and "Only store admins" in users.note.text()
-        users.table.selectRow(0)
-        assert not users.add_button.isEnabled() and not users.remove_button.isEnabled()
-        members = MembersDialog(window)
-        members.table.selectRow(0)
-        assert "only its owners" in members.note.text()
-        assert not members.add_button.isEnabled() and not members.revoke_button.isEnabled()
-        users.close()
-        members.close()
-        window.close()
-    finally:
-        call(desk, theirs.close)
 
 
 def _store_id(person):
