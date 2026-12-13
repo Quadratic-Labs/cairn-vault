@@ -199,3 +199,7 @@ async with Store(storage, cache_path, identity, store_id) as store:
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
+
+`main` carries the development version of the next release. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the release process and
+[CHANGELOG.md](CHANGELOG.md) for what changed.

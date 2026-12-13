@@ -1,7 +1,7 @@
 [project]
 readme = "README.md"
 name = "cairnvault"
-version = "0.1.0"
+version = "0.1.0.dev0"
 description = "A shared password manager on CairnDB: client-side encryption, signed history, no server"
 authors = [
     { name = "Thomas Zamojski", email = "thomas.zamojski@quadratic-labs.com" }
