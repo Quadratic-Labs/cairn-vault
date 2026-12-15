@@ -1,0 +1,52 @@
+# Check every change: lint, format, and the tests.
+#
+# Runs on pull requests to main and release branches, and on pushes to them,
+# so main and every release line stay green.
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+    branches: [main, "release/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0  # no floating major tag
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: ruff check
+        run: uv run --no-sync ruff check --output-format github .
+      - name: ruff format
+        run: uv run --no-sync ruff format --check .
+
+  tests:
+    runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen  # the desktop tests run without a display
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0  # no floating major tag
+        with:
+          enable-cache: true
+      - name: Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - name: Install
+        run: uv sync --locked
+      - name: pytest
+        run: uv run --no-sync pytest
